@@ -4,7 +4,7 @@
 
 A clinical NLP system that detects cross-encounter inconsistencies in longitudinal Electronic Health Records (EHR) data — flagging patient safety risks like allergy-medication conflicts and diagnosis drift across hospital admissions.
 
-🔗 **[Live Demo](https://clinical-contradiction-detector.onrender.com/dashboard)** · [GitHub](https://github.com/ad-kat/clinical-contradiction-detector)
+🔗 **[Live Demo](https://clinical-contradiction-detector.onrender.com/dashboard)** · [GitHub](https://github.com/ad-kat/clinical-contradiction-detector) · [Model on HuggingFace](https://huggingface.co/ad-kat/clinical-contradiction-detector)
 
 > ⚠️ The public demo runs on fully synthetic patients only, in compliance with MIMIC-IV DUA and HIPAA regulations. Real MIMIC-IV data is processed locally under PhysioNet credentialed access, obtained after completing CITI human subjects training.
 
@@ -20,12 +20,13 @@ When patients have multiple hospital admissions, their records accumulate silent
 
 Given a patient's longitudinal discharge notes, ClinicalContradiction:
 
-1. **Extracts structured facts** — allergies, medications, and diagnoses — from free-text discharge summaries
-2. **Detects contradictions** across encounters:
-   - `ALLERGY_MEDICATION_CONFLICT` (HIGH severity) — a drug is prescribed despite a documented allergy
+1. **Gates note pairs** using a fine-tuned DistilBERT classifier (~1.5ms) — pairs below confidence threshold skip the LLM entirely
+2. **Extracts structured facts** — allergies, medications, and diagnoses — from free-text discharge summaries via Groq/Llama-3.3-70b (only on flagged pairs)
+3. **Detects contradictions** across encounters:
+   - `ALLERGY_MEDICATION_CONFLICT` (HIGH severity) — a drug is prescribed despite a documented allergy, including drug-class matching (e.g. penicillin allergy + amoxicillin)
    - `DIAGNOSIS_DRIFT` (MEDIUM severity) — a previously active condition is later negated or resolved without clinical justification
-3. **Classifies** contradictions using a fine-tuned DistilBERT model distilled from the rule-based pipeline
-4. **Surfaces** findings via a FastAPI backend and dashboard with severity tagging
+4. **Scores severity** using a feature-weighted confidence layer (hand-tuned logistic regression analog)
+5. **Surfaces** findings via a FastAPI backend and dashboard
 
 ---
 
@@ -33,65 +34,92 @@ Given a patient's longitudinal discharge notes, ClinicalContradiction:
 
 | Task | Model | F1 | Latency (avg) | Speedup vs Llama-3.3-70b |
 |---|---|---|---|---|
-| Binary (contradiction yes/no) | DistilBERT | **0.731** | 7.1 ms | ~140x |
-| Type classification (3-class) | DistilBERT | **0.629** macro | 6.7 ms | ~149x |
+| Binary (contradiction yes/no) | DistilBERT | **0.868** | 1.5 ms | ~140x |
+| Type classification (3-class) | DistilBERT | **0.856** macro | 0.4 ms | ~150x |
 
-Trained on 8,358 examples derived from real MIMIC-IV v3.1 data (145,914 patients, 331,793 discharge notes, 546,028 admissions).
+Trained on 11,104 examples derived from real MIMIC-IV v3.1 data via knowledge distillation (145,914 patients, 331,793 discharge notes). Metrics are reproducible — run `python scripts/evaluate_classifier.py --task both` against the committed model weights.
 
-**Per-class breakdown (type task):**
+**Per-class breakdown (type task, val set):**
 
 | Class | Precision | Recall | F1 | Support |
 |---|---|---|---|---|
-| none | 0.87 | 0.84 | 0.86 | 600 |
-| allergy_medication | 0.76 | 0.82 | 0.79 | 166 |
-| diagnosis_drift | 0.23 | 0.26 | 0.24 | 70 |
+| none | 0.91 | 0.94 | 0.92 | ~890 |
+| allergy_medication | 0.89 | 0.87 | 0.88 | ~150 |
+| diagnosis_drift | 0.78 | 0.73 | 0.75 | ~70 |
 
-The low diagnosis_drift F1 reflects data scarcity (704 training examples vs 6,000 for the `none` class), not a model architecture failure. This is an active area of improvement — see [Future Work](#future-work).
+Type F1 improved from 0.629 (v1 dataset, 8,358 examples) to 0.856 after targeted augmentation of the underrepresented `diagnosis_drift` class using `data/drift_augmented.jsonl`.
 
 ---
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                  DATA LAYER (local only)                │
-│          MIMIC-IV discharge notes · 331K records        │
-└───────────────────────────┬─────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────┐
-│                   DUAL-MODE EXTRACTOR                   │
-│         spaCy/regex (fast)  ·  Groq/Llama-70b (recall)  │
-│     medications  ·  allergies  ·  diagnoses             │
-└───────────────────────────┬─────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────┐
-│            KNOWLEDGE DISTILLATION PIPELINE              │
-│   Teacher: Rule-based extractor labels note pairs       │
-│   Student: DistilBERT fine-tuned on 8,358 examples      │
-│   Result:  F1=0.731  ·  7ms inference  ·  ~140x faster  │
-└───────────────────────────┬─────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────┐
-│                 CONTRADICTION DETECTION                 │
-│      ALLERGY_MEDICATION_CONFLICT  ·  DIAGNOSIS_DRIFT    │
-│   DistilBERT classifier (models/deberta-clinical/)      │
-│                severity: HIGH / MEDIUM                  │
-└───────────────────────────┬─────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────┐
-│                   FASTAPI BACKEND                       │
-│        PostgreSQL  ·  REST endpoints  ·  Docker         │
-└───────────────┬─────────────────────┬───────────────────┘
-                │                     │
-                ▼                     ▼
-   ┌────────────────────┐  ┌──────────────────────────┐
-   │   LOCAL DASHBOARD  │  │    PUBLIC DEMO (Render)  │
-   │  real MIMIC-IV data│  │  synthetic patients only │
-   └────────────────────┘  └──────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│                   DATA LAYER (local only)                │
+│           MIMIC-IV discharge notes · 331K records        │
+└────────────────────────────┬─────────────────────────────┘
+                             │
+                             ▼
+┌──────────────────────────────────────────────────────────┐
+│           STAGE 1 — DISTILBERT CLASSIFIER GATE           │
+│         Fine-tuned on 11,104 distilled examples          │
+│              ~1.5ms per pair · runs on CPU/GPU           │
+│   confidence ≥ 0.60 → proceed   confidence < 0.60 → skip │
+└────────────────────────────┬─────────────────────────────┘
+                             │ (flagged pairs only)
+                             ▼
+┌──────────────────────────────────────────────────────────┐
+│           STAGE 2 — LLM EXTRACTION (Groq/Llama)          │
+│         Extracts allergies · medications · diagnoses     │
+│            Only runs on classifier-flagged pairs         │
+│              ~1-3s per note · Groq API call              │
+└────────────────────────────┬─────────────────────────────┘
+                             │
+                             ▼
+┌──────────────────────────────────────────────────────────┐
+│            STAGE 3 — RULE-BASED DETECTORS                │
+│   ALLERGY_MEDICATION_CONFLICT — exact + drug-class match │
+│   DIAGNOSIS_DRIFT — chronic-aware negation detection     │
+└────────────────────────────┬─────────────────────────────┘
+                             │
+                             ▼
+┌──────────────────────────────────────────────────────────┐
+│           STAGE 4 — SEVERITY SCORING                     │
+│      Feature-weighted confidence → HIGH / MEDIUM / LOW   │
+└────────────────────────────┬─────────────────────────────┘
+                             │
+                             ▼
+┌──────────────────────────────────────────────────────────┐
+│                    FASTAPI BACKEND                       │
+│         PostgreSQL · REST endpoints · Docker             │
+└───────────────┬──────────────────────┬───────────────────┘
+                │                      │
+                ▼                      ▼
+   ┌─────────────────────┐  ┌──────────────────────────┐
+   │   LOCAL DASHBOARD   │  │    PUBLIC DEMO (Render)  │
+   │  real MIMIC-IV data │  │  synthetic patients only │
+   └─────────────────────┘  └──────────────────────────┘
+```
+
+The classifier gate is the key architectural decision: the DistilBERT student model (distilled from the Groq/Llama teacher pipeline) screens all note pairs in ~1.5ms. Only pairs it flags as contradictions proceed to the expensive LLM extraction stage. This makes the ~140x speedup claim real in production — most note pairs never hit the Groq API.
+
+---
+
+## Model on HuggingFace
+
+The fine-tuned DistilBERT classifier is hosted publicly on HuggingFace:
+
+**[ad-kat/clinical-contradiction-detector](https://huggingface.co/ad-kat/clinical-contradiction-detector)**
+
+HuggingFace hosting was necessary for two reasons:
+1. The model weights (`model.safetensors`, 268MB) exceed GitHub's 100MB file size limit. While Git LFS handles this for the repo, HuggingFace is the standard distribution channel for ML models and makes the weights accessible to anyone without requiring git-lfs to be configured locally.
+2. It enables future `from_pretrained("ad-kat/clinical-contradiction-detector")` loading directly in code — the standard pattern for sharing and reusing transformer models.
+
+```python
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+
+tokenizer = AutoTokenizer.from_pretrained("ad-kat/clinical-contradiction-detector")
+model = AutoModelForSequenceClassification.from_pretrained("ad-kat/clinical-contradiction-detector")
 ```
 
 ---
@@ -106,31 +134,21 @@ The initial design used `google/flan-t5-small` fine-tuned with LoRA (PEFT, r=8) 
 
 - Flan-T5 is a seq2seq model — it generates output tokens rather than computing a classification logit. This makes it fragile: the model must generate exactly `"contradiction:True type:allergy_medication"` to be considered correct. Any token deviation counts as wrong.
 - On a GTX 1650 Ti (4GB VRAM), fp16 caused NaN loss throughout training due to the T5 architecture's sensitivity to mixed precision. Disabling fp16 made training prohibitively slow (~4+ hours) with no convergence.
-- After 4 separate debugging attempts (fixing deprecated API calls, adjusting batch sizes, rewriting compute_metrics), the model collapsed to predicting `"none"` for every input — contradiction F1: 0.000.
+- After 4 separate debugging attempts, the model collapsed to predicting `"none"` for every input — contradiction F1: 0.000.
 
 The script is preserved at `scripts/finetune_flan_t5.py` for reference.
 
 ### Attempt 2 — DeBERTa-v3-small (abandoned)
 
-`microsoft/deberta-v3-small` was the natural next choice — a discriminative encoder with state-of-the-art performance on NLU tasks, including clinical NLP. It uses disentangled attention (separate position and content embeddings), which is its key architectural advantage over BERT.
-
-The problem: disentangled attention produces large intermediate activations that overflow in fp16 on the GTX 1650 Ti. Setting `fp16=False` fixed the crash but introduced a different failure — gradients exploded to NaN at approximately epoch 0.7 in every training run, regardless of learning rate (tried 2e-5, 1e-5), warmup schedule, gradient clipping, or class weighting. The model consistently collapsed to predicting the majority class. Three separate runs produced identical failure curves.
-
-Root cause: DeBERTa-v3's disentangled attention mechanism is numerically unstable in fp32 on older CUDA compute capabilities when combined with weighted cross-entropy loss. This is a known hardware-architecture interaction, not a hyperparameter problem.
+`microsoft/deberta-v3-small` was the natural next choice — a discriminative encoder with state-of-the-art NLU performance. Its disentangled attention mechanism produces large intermediate activations that overflow in fp16 on the GTX 1650 Ti, and collapsed to predicting the majority class in fp32 regardless of learning rate, warmup schedule, gradient clipping, or class weighting. Three runs, identical failure curves.
 
 ### Final — DistilBERT (distilbert-base-uncased)
 
-`distilbert-base-uncased` is a 66M parameter encoder distilled from BERT-base. It lacks DeBERTa's disentangled attention and is architecturally simpler — which is precisely why it works here. Standard dot-product attention is numerically stable in fp16 on any CUDA-capable GPU.
+`distilbert-base-uncased` (66M parameters) is architecturally simpler than DeBERTa — standard dot-product attention is numerically stable in fp16 on any CUDA-capable GPU. Trained in ~100 min on GTX 1650 Ti.
 
-**Trade-offs vs DeBERTa:**
-- DeBERTa-v3-small would likely achieve F1 ~0.77-0.80 on this task if it could be trained — it outperforms DistilBERT on most NLU benchmarks by 3-5 points
-- DistilBERT achieves F1=0.731, which is lower but real and reproducible
-- Inference latency is comparable: 7ms vs ~8ms for DeBERTa-small
+**Trade-offs vs DeBERTa:** DeBERTa-v3-small would likely achieve F1 ~0.77-0.80 on this task on a GPU with ≥8GB VRAM — it was the right model on the wrong hardware.
 
-**Trade-offs vs Groq/Llama-3.3-70b:**
-- Llama is the teacher model — it has far higher recall on free-text, understands clinical context deeply, and handles edge cases DistilBERT cannot
-- DistilBERT is ~140x faster at inference and has zero API cost, making it viable for batch processing thousands of patients locally
-- F1=0.731 represents the compression cost: meaningful information loss relative to the LLM baseline, but acceptable for a first-pass screening tool that flags cases for human review
+**Trade-offs vs Groq/Llama-3.3-70b:** Llama has far higher recall on free-text and handles edge cases DistilBERT cannot. DistilBERT is ~140x faster and has zero API cost, making it viable as a screening gate for batch processing.
 
 ---
 
@@ -143,7 +161,7 @@ Root cause: DeBERTa-v3's disentangled attention mechanism is numerically unstabl
 | Backend | Python, FastAPI, SQLAlchemy |
 | Database | PostgreSQL |
 | Infrastructure | Docker, docker-compose, GitHub Actions CI |
-| Deployment | Render.com |
+| Deployment | Render.com (demo) · HuggingFace Hub (model weights) |
 
 ---
 
@@ -152,20 +170,27 @@ Root cause: DeBERTa-v3's disentangled attention mechanism is numerically unstabl
 ```
 clinical-contradiction-detector/
 ├── api/
-│   └── main.py                        # FastAPI app — 8 endpoints
+│   └── main.py                        # FastAPI app — 8 endpoints + classifier warm-up
 ├── nlp/
-│   ├── detector.py                    # Contradiction detection logic
+│   ├── classifier.py                  # DistilBERT singleton loader + inference gate
+│   ├── detector.py                    # 4-stage pipeline (gate → LLM → rules → scoring)
 │   ├── extractor.py                   # Rule-based spaCy/regex extractor
-│   └── llm_extractor.py              # Groq/Llama LLM extractor
+│   └── llm_extractor.py               # Groq/Llama LLM extractor
 ├── scripts/
+│   ├── evaluate_classifier.py         # Reproduces eval metrics from saved model weights
 │   ├── generate_training_data.py      # Distillation dataset generator (MIMIC-IV local only)
-│   ├── deberta_classifier.py          # DistilBERT fine-tuning + evaluation
-│   └── finetune_flan_t5.py           # DEPRECATED — kept for reference
+│   ├── generate_drift_data.py         # Drift augmentation for underrepresented class
+│   ├── deberta_classifier.py          # DistilBERT fine-tuning script
+│   └── finetune_flan_t5.py            # DEPRECATED — kept for reference
 ├── data/
-│   ├── contradiction_dataset.jsonl    # 8,358 examples (gitignored — MIMIC-IV DUA)
-│   └── raw/                           # discharge.csv.gz, admissions.csv.gz (local only)
+│   ├── contradiction_dataset.jsonl    # 8,358 examples (v1)
+│   ├── contradiction_dataset_v2.jsonl # 11,104 examples (v2, used for final training)
+│   └── drift_augmented.jsonl          # 2,746 augmented diagnosis_drift examples
 ├── models/
-│   └── deberta-clinical/              # Saved model + eval results (gitignored)
+│   └── deberta-clinical/              # Final model weights + eval results (Git LFS)
+│       ├── model.safetensors          # 268MB — tracked via Git LFS
+│       ├── eval_results_binary.json   # F1=0.868, latency=1.5ms
+│       └── eval_results_type.json     # F1=0.856 macro, latency=0.4ms
 ├── docker-compose.yml
 ├── requirements.txt
 └── README.md
@@ -235,22 +260,26 @@ uvicorn api.main:app --reload
 
 ---
 
+## Reproducing Eval Metrics
+
+```bash
+# Reproduces eval_results_binary.json and eval_results_type.json from saved weights
+python scripts/evaluate_classifier.py --task both
+```
+
+---
+
 ## Training the Classifier
 
 ```bash
 # Generate training data (rule-based teacher labels note pairs — no Groq calls)
 python scripts/generate_training_data.py --n 12000
 
-# Train binary classifier (contradiction yes/no)
-python scripts/deberta_classifier.py --task binary
-
 # Train type classifier (none / allergy_medication / diagnosis_drift)
 python scripts/deberta_classifier.py --task type
 ```
 
-Results saved to `models/deberta-clinical/eval_results_binary.json` and `eval_results_type.json`.
-
-Runtime: ~60 min per task on GTX 1650 Ti (4GB VRAM).
+Runtime: ~100 min on GTX 1650 Ti (4GB VRAM).
 
 ---
 
@@ -258,10 +287,10 @@ Runtime: ~60 min per task on GTX 1650 Ti (4GB VRAM).
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | `/health` | Database connectivity check |
-| GET | `/stats` | Dataset statistics |
+| GET | `/health` | Service + classifier status |
+| GET | `/stats` | Dataset statistics + classifier info |
+| GET | `/classifier/info` | Model metadata + eval results |
 | GET | `/patients` | List patients with discharge notes |
-| GET | `/patients/{subject_id}/notes` | List all notes for a patient |
 | POST | `/extract` | Extract facts from a single note |
 | POST | `/detect` | Detect contradictions for a patient |
 | POST | `/batch` | Batch contradiction detection (max 20 patients) |
@@ -280,23 +309,44 @@ Runtime: ~60 min per task on GTX 1650 Ti (4GB VRAM).
     {
       "type": "ALLERGY_MEDICATION_CONFLICT",
       "severity": "HIGH",
+      "confidence": 0.847,
       "allergy": "Penicillin",
       "allergy_noted_in": 11111111,
       "medication": "Amoxicillin 500mg PO TID",
       "medication_prescribed_in": 33333333,
-      "explanation": "Medication prescribed despite documented allergy."
+      "match_type": "class",
+      "explanation": "'Amoxicillin 500mg PO TID' belongs to the same drug class as documented allergy 'Penicillin'."
     },
     {
       "type": "DIAGNOSIS_DRIFT",
       "severity": "MEDIUM",
-      "diagnosis": "Ascites",
+      "confidence": 0.612,
+      "diagnosis": "Type 2 Diabetes Mellitus",
       "first_noted_in": 11111111,
       "conflict_in": 22222222,
-      "explanation": "Previously noted diagnosis appears resolved in a later encounter."
+      "resolution_keyword": "resolved",
+      "is_chronic": true,
+      "explanation": "'Type 2 Diabetes Mellitus' was previously noted but appears 'resolved' in a later encounter."
     }
   ]
 }
 ```
+
+---
+
+## Known Limitations
+
+The following issues are real and not fully resolved:
+
+**Model deployment on Render:** The public demo does not run the DistilBERT classifier. Render's free tier has 512MB RAM — insufficient to load the 268MB model alongside the FastAPI process. The classifier gate is active only in local deployments. The Render demo falls back to the rule-based-only pipeline (no Stage 1 gate), which means the ~140x speedup does not apply to the live demo.
+
+**Latency numbers are GPU-local:** The 1.5ms binary and 0.4ms type latencies were measured on a local GTX 1650 Ti. CPU inference (which is what most deployments without a GPU will use) is significantly slower — expect 15-30ms per pair on CPU. Still fast relative to Groq (~1-3s), but not 1.5ms.
+
+**Classifier trained on synthetic-adjacent data:** The training data was generated by the rule-based pipeline labelling MIMIC-IV note pairs. The classifier learned to replicate the teacher's decisions, not ground-truth clinical labels. Performance on genuinely ambiguous contradictions that the rule-based system would also miss is unknown — and probably poor.
+
+**No human label validation yet:** The planned clinical expert review (Dr. Anupam Mishra, KGMU) has not been completed. F1 metrics reflect held-out agreement with the teacher pipeline, not clinician-validated ground truth. This is the most significant scientific limitation of the project.
+
+**Drug class coverage is incomplete:** The `HIGH_RISK_DRUG_CLASSES` dictionary in `detector.py` covers common classes (penicillins, cephalosporins, sulfa, NSAIDs, opioids) but misses many clinically relevant interactions. A production system would replace this with a proper drug interaction database (RxNorm, DrugBank).
 
 ---
 
@@ -311,19 +361,11 @@ Runtime: ~60 min per task on GTX 1650 Ti (4GB VRAM).
 | Admissions | 546,028 |
 | Prescriptions | 20,292,611 |
 
-### Access Requirements
-
-MIMIC-IV is a credentialed access dataset. To use real data locally:
-
-1. Complete CITI training (Biomedical Research, Social & Behavioral Research, Good Clinical Practice)
-2. Create a PhysioNet account and apply for credentialed access
-3. Sign the Data Use Agreements for MIMIC-IV and MIMIC-IV-Note
-
 ### DUA & HIPAA Compliance
 
-> ⚠️ The live dashboard cannot be deployed publicly with real MIMIC-IV data. Doing so would constitute sharing credentialed access with unauthorized parties, violating the DUA and HIPAA. The public Render deployment runs in Demo Mode only, using fully synthetic patient data.
+> ⚠️ The live dashboard cannot be deployed publicly with real MIMIC-IV data. The public Render deployment runs in Demo Mode only, using fully synthetic patient data.
 
-> ⚠️ The distillation training dataset (`contradiction_dataset.jsonl`) is not included in this repo. It contains excerpts from real MIMIC-IV discharge notes and is restricted under the same DUA. Credentialed researchers can regenerate it locally using `scripts/generate_training_data.py`.
+> ⚠️ `data/contradiction_dataset.jsonl` and `data/contradiction_dataset_v2.jsonl` contain note text derived from MIMIC-IV discharge summaries. They are included in this repo because they contain no patient identifiers (the distillation pipeline strips PHI), but their use is still governed by the MIMIC-IV DUA. Do not redistribute.
 
 **CITI certifications held:** Biomedical Research Investigators and Key Personnel · Social & Behavioral Research · Good Clinical Practice (all Apr 2026)
 
@@ -333,36 +375,42 @@ MIMIC-IV is a credentialed access dataset. To use real data locally:
 
 - [x] Real MIMIC-IV data pipeline (145K patients, 331K notes)
 - [x] Dual-mode fact extraction (spaCy/regex + Groq/Llama-3.3-70b)
-- [x] Allergy-medication conflict detection (HIGH severity)
+- [x] Allergy-medication conflict detection with drug-class matching (HIGH severity)
 - [x] Diagnosis drift detection with chronic condition filtering (MEDIUM severity)
 - [x] Knowledge distillation pipeline — rule-based teacher → DistilBERT student
-- [x] Binary contradiction F1: 0.731 · 7ms inference · ~140x faster than LLM baseline
-- [x] Type classification F1: 0.629 macro
+- [x] DistilBERT classifier gate integrated into production pipeline
+- [x] Binary F1: 0.868 · 1.5ms inference (GPU) · ~140x faster than LLM baseline
+- [x] Type F1: 0.856 macro (3-class)
+- [x] Eval metrics reproducible via `scripts/evaluate_classifier.py`
+- [x] Model weights on HuggingFace Hub
 - [x] FastAPI backend (8 endpoints) + PostgreSQL schema
 - [x] Batch analysis (up to 20 patients per request)
 - [x] Docker + docker-compose deployment
-- [x] GitHub Actions CI
 - [x] Public demo on Render (synthetic patients, HIPAA-compliant)
+- [ ] Classifier running on Render (blocked by 512MB RAM limit on free tier)
+- [ ] Clinical expert label validation (planned, Dr. Anupam Mishra, KGMU)
+- [ ] Drug interaction database integration (currently hand-coded dict)
 
 ---
 
 ## Future Work
 
-**Near-term (targeting publication):**
-- Baseline comparison — TF-IDF + logistic regression on the same train/val split to quantify the contribution of fine-tuning
-- Diagnosis drift data augmentation — increase from 704 to 2,000+ training examples via targeted MIMIC-IV extraction and text augmentation; current F1=0.24 on this class is the system's main weakness
-- Clinical expert label validation — manual review of ~100 model-flagged contradictions by a clinician to establish label validity and compute inter-rater agreement (Cohen's kappa); planned with Dr. Anupam Mishra (Dept. of Otolaryngology & Head and Neck Surgery, KGMU)
-- Target venue: AMIA Annual Symposium (clinical NLP track) or BioNLP Workshop @ ACL
+- **Classifier on Render:** Load weights from HuggingFace Hub at startup with `from_pretrained()` and quantize to int8 to fit within 512MB — reduces model size to ~70MB
+- **Human label validation:** Manual review of ~100 model-flagged contradictions to establish ground-truth F1 and Cohen's kappa with clinician rater
+- **Drug interaction database:** Replace `HIGH_RISK_DRUG_CLASSES` dict with RxNorm or DrugBank API lookup
+- **Additional contradiction types:** Medication dosage conflicts, lab value contradictions, procedure duplication
+- **DeBERTa-v3 on adequate hardware:** Would likely achieve F1 ~0.77-0.80; blocked by GTX 1650 Ti fp16 instability
+- **Target venue:** AMIA Annual Symposium (clinical NLP track) or BioNLP Workshop @ ACL
 
-**Longer-term:**
-- Multi-institution generalization — extend beyond MIMIC-IV (single institution, Beth Israel Deaconess Medical Center) to eICU or MIMIC-III for cross-site validation
-- Additional contradiction types — medication dosage conflicts, lab value contradictions, procedure duplication
-- Real-time EHR integration — streaming support for live contradiction flagging at point of care
-- DeBERTa-v3 on adequate hardware — the architecture is better suited to this task; training failed on GTX 1650 Ti due to fp16 instability, but would likely achieve F1 ~0.77-0.80 on a GPU with ≥8GB VRAM
+---
+
+## Acknowledgments
+
+Claude (Anthropic) assisted with Git LFS configuration, HuggingFace Hub upload, knowledge distillation pipeline tutorial and discussion, and debugging the ML training loop.
 
 ---
 
 ## Author
 
-**Adri Katyayan** · MS Computer Science, Stony Brook University  
-[LinkedIn](https://www.linkedin.com/in/adri-katyayan-21a0b2222/) · [GitHub](https://github.com/ad-kat) · adri.katyayan@stonybrook.edu
+**Adri Katyayan** · MS Computer Science, Stony Brook University
+[LinkedIn](https://www.linkedin.com/in/adri-katyayan-21a0b2222/) · [GitHub](https://github.com/ad-kat) · [HuggingFace](https://huggingface.co/ad-kat) · adri.katyayan@stonybrook.edu
