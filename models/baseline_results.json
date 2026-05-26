@@ -1,0 +1,39 @@
+{
+  "baseline_binary": {
+    "task": "binary",
+    "model": "tfidf_logreg",
+    "tfidf_ngram": "(1,2)",
+    "tfidf_max_features": 50000,
+    "logreg_C": 1.0,
+    "class_weight": "balanced",
+    "train_examples": 7522,
+    "val_examples": 836,
+    "f1": 0.714,
+    "f1_average": "binary",
+    "avg_latency_ms": 0.803,
+    "p95_latency_ms": 1.066,
+    "train_time_s": 2.97
+  },
+  "baseline_type": {
+    "task": "type",
+    "model": "tfidf_logreg",
+    "tfidf_ngram": "(1,2)",
+    "tfidf_max_features": 50000,
+    "logreg_C": 1.0,
+    "class_weight": "balanced",
+    "train_examples": 7522,
+    "val_examples": 836,
+    "f1": 0.643,
+    "f1_average": "macro",
+    "avg_latency_ms": 1.185,
+    "p95_latency_ms": 1.534,
+    "train_time_s": 9.38
+  },
+  "distilbert_reference": {
+    "binary_f1": 0.731,
+    "binary_latency_ms": 7.1,
+    "type_f1_macro": 0.629,
+    "type_latency_ms": 6.7,
+    "speedup_vs_groq": "~140x"
+  }
+}

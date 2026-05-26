@@ -2,22 +2,53 @@
 detector.py
 Cross-encounter contradiction detection for ClinicalContradiction.
 
-Two detector types right now:
+Architecture (as of May 2026):
+─────────────────────────────
+  Stage 1 — DistilBERT classifier gate (~7ms/pair, CPU)
+      ↓ confidence ≥ 0.60 → proceed
+      ↓ confidence < 0.60 → skip this note pair (no contradiction)
+
+  Stage 2 — LLM extraction (Groq/Llama-3.3-70b, ~1-3s/note)
+      ↓ extracts structured facts: allergies, medications, diagnoses
+
+  Stage 3 — Rule-based detectors
+      ↓ ALLERGY_MEDICATION_CONFLICT — exact + drug-class matching
+      ↓ DIAGNOSIS_DRIFT — resolved/negated diagnosis detection
+
+  Stage 4 — ML severity scoring
+      ↓ feature-weighted confidence score per contradiction
+      ↓ maps score → HIGH / MEDIUM / LOW severity
+
+The classifier is a student model distilled from the teacher pipeline
+(Stage 2-4). Using it as a gate makes ~140x speedup real in production:
+most note pairs never hit the Groq API.
+
+Detector types:
   - ALLERGY_MEDICATION_CONFLICT
   - DIAGNOSIS_DRIFT
-
-Added chronic filtering + ML severity scoring layer (Apr 2026)
-TODO: add drug interaction checker at some point? not urgent
 """
 
 from __future__ import annotations
 
 import re
+import logging
+from itertools import combinations
+
 from nlp.llm_extractor import extract_all
+from nlp.classifier import get_classifier
+
+logger = logging.getLogger(__name__)
+
+# ── classifier gate config ────────────────────────────────────────────────────
+# note pairs below this confidence are skipped (no LLM call made)
+CLASSIFIER_GATE_THRESHOLD = 0.60
+
+# when classifier is unavailable (e.g. model dir missing), fall through to
+# full pipeline for every pair — degraded but functional
+CLASSIFIER_AVAILABLE = None  # resolved lazily on first call
 
 
-# chronic conditions that can't truly resolve -- flag differently
-# expanded this significantly, was way too short before (had like 15 entries)
+# chronic conditions that can't truly resolve — flag differently
 CHRONIC_CONDITIONS: set[str] = {
     # metabolic
     "diabetes", "diabetes mellitus", "type 1 diabetes", "type 2 diabetes",
@@ -52,38 +83,31 @@ CHRONIC_CONDITIONS: set[str] = {
     "sickle cell", "hemophilia", "thalassemia",
 }
 
-# prefixes that mark a diagnosis as historical -- skip for drift
 HISTORICAL_PREFIXES: tuple[str, ...] = (
     "hx of", "history of", "h/o", "past history of",
     "prior history of", "previous history of", "pmh of",
     "past medical history of", "known history of",
 )
 
-# if these are in the note near the diagnosis, it's currently active
-# (prevents chronic conditions from being over-filtered)
 ACTIVE_CONTEXT_PHRASES: tuple[str, ...] = (
     "currently", "active", "ongoing", "persistent", "poorly controlled",
     "well controlled", "managed with", "on treatment for", "continues to have",
     "presents with", "admitted for", "exacerbation of",
 )
 
-# keywords that suggest a diagnosis has been negated / resolved
 RESOLVED_KEYWORDS: list[str] = [
     "resolved", "no longer", "ruled out", "negative for",
     "denies", "no evidence of", "without", "absent", "cleared",
 ]
 
 
-# ---------------------------------------------------------------------------
-# normalisation helpers
-# ---------------------------------------------------------------------------
+# ── normalisation helpers ─────────────────────────────────────────────────────
 
 def normalize(text: str) -> str:
     return text.lower().strip()
 
 
 def normalize_diagnosis(diagnosis: str) -> str:
-    """strip historical prefixes so we get the bare condition name"""
     d = normalize(diagnosis)
     for prefix in HISTORICAL_PREFIXES:
         if d.startswith(prefix):
@@ -102,16 +126,8 @@ def is_historical(diagnosis: str) -> bool:
 
 
 def context_confirms_active(diagnosis: str, note_text: str) -> bool:
-    """
-    check if the note actually confirms the diagnosis is currently active.
-    looks in a ~200 char window around each mention of the condition.
-
-    this is important for chronic conditions -- we don't want to suppress
-    something like "COPD exacerbation" just because COPD is in the chronic list
-    """
     diag_key = normalize_diagnosis(diagnosis)
     text_lower = note_text.lower()
-
     for match in re.finditer(re.escape(diag_key), text_lower):
         start = max(0, match.start() - 100)
         end = min(len(text_lower), match.end() + 100)
@@ -121,35 +137,18 @@ def context_confirms_active(diagnosis: str, note_text: str) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# chronic condition filtering (refined)
-# ---------------------------------------------------------------------------
+# ── chronic filtering ─────────────────────────────────────────────────────────
 
 def should_skip_for_drift(diagnosis: str, note_text: str) -> bool:
-    """
-    decides whether to exclude a diagnosis from drift detection.
-
-    rules:
-    1. always skip historical prefixes (hx of, h/o, etc.)
-    2. skip chronic conditions UNLESS the note actively confirms they're
-       currently presenting -- then keep them so we catch real exacerbation drift
-    """
     if is_historical(diagnosis):
         return True
-
     if is_chronic(diagnosis):
-        # only skip if it's NOT actively confirmed in this note
         if not context_confirms_active(diagnosis, note_text):
             return True
-
     return False
 
 
 def is_chronic_reappearance(diagnosis: str, later_notes: list[dict]) -> bool:
-    """
-    returns True if a 'resolved' diagnosis shows up as active again in
-    subsequent notes. used to boost confidence score on confirmed reappearances.
-    """
     diag_key = normalize_diagnosis(diagnosis)
     for note in later_notes:
         text_lower = note["text"].lower()
@@ -158,26 +157,14 @@ def is_chronic_reappearance(diagnosis: str, later_notes: list[dict]) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# severity scoring ML layer
-# ---------------------------------------------------------------------------
-# feature-based confidence scorer, produces 0.0-1.0 per contradiction.
-# think of it as a hand-tuned logistic regression -- each feature has a weight,
-# scores sum and clamp to [0,1], then map to HIGH/MEDIUM/LOW.
-#
-# could replace this with a proper sklearn model later if we get labelled data,
-# but this is good enough for now and way more interpretable
+# ── severity scoring ──────────────────────────────────────────────────────────
 
-# weights -- tweaked through testing, may need adjustment
 _W = {
-    # allergy-medication features
     "allergy_exact_match":       0.40,
     "allergy_class_match":       0.30,
     "multiple_encounters_gap":   0.15,
     "allergy_in_problem_list":   0.10,
     "high_risk_drug_class":      0.15,
-
-    # diagnosis drift features
     "chronic_condition":         0.20,
     "reappears_after_resolved":  0.35,
     "keyword_strength":          0.20,
@@ -185,8 +172,6 @@ _W = {
     "diagnosis_in_problem_list": 0.10,
 }
 
-# drug class synonym map -- this is what catches penicillin -> amoxicillin etc.
-# will expand as needed
 HIGH_RISK_DRUG_CLASSES: dict[str, list[str]] = {
     "penicillin": [
         "amoxicillin", "ampicillin", "piperacillin", "nafcillin",
@@ -216,7 +201,6 @@ HIGH_RISK_DRUG_CLASSES: dict[str, list[str]] = {
     ],
 }
 
-# keyword strength for negation (higher = stronger signal of actual resolution)
 KEYWORD_STRENGTH: dict[str, float] = {
     "ruled out":      1.0,
     "negative for":   0.9,
@@ -231,7 +215,6 @@ KEYWORD_STRENGTH: dict[str, float] = {
 
 
 def _get_drug_class(drug_name: str) -> str | None:
-    """return the class name for a drug, None if not found"""
     d = normalize(drug_name).split()[0]
     for cls, members in HIGH_RISK_DRUG_CLASSES.items():
         if d in members or any(m.startswith(d) for m in members):
@@ -240,50 +223,31 @@ def _get_drug_class(drug_name: str) -> str | None:
 
 
 def _allergy_class_conflict(allergy: str, medication: str) -> bool:
-    """
-    True if medication is in the same drug class as the allergy.
-    e.g. allergy=penicillin, medication=amoxicillin -> True
-    """
     a_key = normalize(allergy).split()[0]
     m_cls = _get_drug_class(medication)
-
     if m_cls and a_key in m_cls:
         return True
-
-    # also check if allergy IS a class name and med is in that class
     if a_key in HIGH_RISK_DRUG_CLASSES:
         meds_in_class = HIGH_RISK_DRUG_CLASSES[a_key]
         m_key = normalize(medication).split()[0]
         return any(m_key in m or m.startswith(m_key) for m in meds_in_class)
-
     return False
 
 
 def score_allergy_conflict(conflict: dict, all_notes: list[dict]) -> tuple[float, str]:
-    """
-    compute confidence score + revised severity for an ALLERGY_MEDICATION_CONFLICT.
-    returns (score, severity_label)
-    """
     score = 0.0
-
     allergy = conflict.get("allergy", "")
     medication = conflict.get("medication", "")
     allergy_admission = conflict.get("allergy_noted_in")
     med_admission = conflict.get("medication_prescribed_in")
 
-    # exact name match
     if normalize(allergy) == normalize(medication.split()[0]):
         score += _W["allergy_exact_match"]
-
-    # drug class match
     if _allergy_class_conflict(allergy, medication):
         score += _W["allergy_class_match"]
-
-    # cross-admission gap (more concerning than same-admission)
     if allergy_admission and med_admission and allergy_admission != med_admission:
         score += _W["multiple_encounters_gap"]
 
-    # "allergy" mentioned in the prescribing note near the medication
     med_key = normalize(medication).split()[0]
     for note in all_notes:
         if note.get("hadm_id") == med_admission:
@@ -292,13 +256,11 @@ def score_allergy_conflict(conflict: dict, all_notes: list[dict]) -> tuple[float
                 score += _W["allergy_in_problem_list"]
                 break
 
-    # high-risk drug class bonus
     if _get_drug_class(medication) is not None:
         score += _W["high_risk_drug_class"]
 
     score = min(score, 1.0)
-    severity = _score_to_severity(score, base="HIGH")
-    return round(score, 3), severity
+    return round(score, 3), _score_to_severity(score, base="HIGH")
 
 
 def score_diagnosis_drift(
@@ -306,19 +268,15 @@ def score_diagnosis_drift(
     all_notes: list[dict],
     sorted_notes: list[dict],
 ) -> tuple[float, str]:
-    """confidence score + revised severity for a DIAGNOSIS_DRIFT"""
     score = 0.0
-
     diagnosis = drift.get("diagnosis", "")
     conflict_admission = drift.get("conflict_in")
     first_admission = drift.get("first_noted_in")
     keyword_used = drift.get("_keyword", "resolved")
 
-    # chronic condition -> more clinically significant
     if is_chronic(diagnosis):
         score += _W["chronic_condition"]
 
-    # reappears in later notes after being resolved -> strong signal
     conflict_idx = next(
         (i for i, n in enumerate(sorted_notes) if n.get("hadm_id") == conflict_admission),
         len(sorted_notes),
@@ -327,11 +285,9 @@ def score_diagnosis_drift(
     if is_chronic_reappearance(diagnosis, later_notes):
         score += _W["reappears_after_resolved"]
 
-    # keyword strength
     kw_strength = KEYWORD_STRENGTH.get(keyword_used, 0.5)
     score += _W["keyword_strength"] * kw_strength
 
-    # how many encounters between first-seen and conflict
     if first_admission and conflict_admission:
         ids_between = [
             n["hadm_id"] for n in sorted_notes
@@ -340,7 +296,6 @@ def score_diagnosis_drift(
         gap = len(set(ids_between))
         score += _W["multi_encounter_drift"] * min(gap / 3.0, 1.0)
 
-    # was it in a problem list / impression section?
     diag_key = normalize_diagnosis(diagnosis)
     for note in all_notes:
         if note.get("hadm_id") == first_admission:
@@ -356,15 +311,10 @@ def score_diagnosis_drift(
                     break
 
     score = min(score, 1.0)
-    severity = _score_to_severity(score, base="MEDIUM")
-    return round(score, 3), severity
+    return round(score, 3), _score_to_severity(score, base="MEDIUM")
 
 
 def _score_to_severity(score: float, base: str) -> str:
-    """
-    map confidence score to severity label.
-    the ML score can only keep or lower the rule-based default, never raise it above HIGH.
-    """
     if score >= 0.70:
         return "HIGH"
     elif score >= 0.40:
@@ -373,32 +323,89 @@ def _score_to_severity(score: float, base: str) -> str:
         return "LOW"
 
 
-# ---------------------------------------------------------------------------
-# extraction
-# ---------------------------------------------------------------------------
+# ── Stage 1: classifier gate ──────────────────────────────────────────────────
+
+def _classifier_gate(notes: list[dict]) -> list[dict]:
+    """
+    Run DistilBERT classifier on all note pairs.
+    Return only the notes that belong to pairs where at least one pair
+    suggests a contradiction (confidence >= threshold).
+
+    This prevents Stage 2 (LLM extraction) from running on notes that
+    the classifier is confident contain no contradictions.
+
+    If the classifier is unavailable, returns all notes unchanged
+    (graceful degradation to full pipeline).
+    """
+    global CLASSIFIER_AVAILABLE
+
+    # resolve availability once
+    if CLASSIFIER_AVAILABLE is None:
+        clf = get_classifier()
+        CLASSIFIER_AVAILABLE = clf.is_available()
+        if not CLASSIFIER_AVAILABLE:
+            logger.warning(
+                "Classifier model not found at %s — running full pipeline on all notes",
+                clf.model_dir,
+            )
+
+    if not CLASSIFIER_AVAILABLE:
+        return notes  # degraded mode: process everything
+
+    clf = get_classifier()
+    sorted_notes = sorted(notes, key=lambda x: x.get("charttime") or "")
+
+    if len(sorted_notes) < 2:
+        return sorted_notes  # nothing to compare
+
+    # check all ordered pairs; keep notes involved in any flagged pair
+    flagged_hadm_ids: set = set()
+    pair_results: list[dict] = []
+
+    for note_a, note_b in combinations(sorted_notes, 2):
+        result = clf.predict(note_a["text"], note_b["text"])
+        pair_results.append({
+            "hadm_a": note_a.get("hadm_id"),
+            "hadm_b": note_b.get("hadm_id"),
+            **result,
+        })
+        if result["is_contradiction"]:
+            flagged_hadm_ids.add(note_a.get("hadm_id"))
+            flagged_hadm_ids.add(note_b.get("hadm_id"))
+
+    if not flagged_hadm_ids:
+        logger.debug("Classifier gate: no contradictions detected — skipping LLM extraction")
+        return []  # empty → detect_all_contradictions returns []
+
+    kept = [n for n in sorted_notes if n.get("hadm_id") in flagged_hadm_ids]
+    skipped = len(sorted_notes) - len(kept)
+    if skipped:
+        logger.info(
+            "Classifier gate: kept %d/%d notes (skipped %d, saved ~%d Groq calls)",
+            len(kept), len(sorted_notes), skipped, skipped,
+        )
+    return kept
+
+
+# ── Stage 2: LLM extraction ───────────────────────────────────────────────────
 
 def extract_all_notes(notes: list[dict]) -> list[dict]:
-    """run LLM extraction once per note and cache results on the note dict"""
+    """Run LLM extraction once per note and cache results on the note dict."""
     return [
         {**note, "_facts": extract_all(note["text"])}
         for note in notes
     ]
 
 
-# ---------------------------------------------------------------------------
-# detectors
-# ---------------------------------------------------------------------------
+# ── Stage 3: rule-based detectors ────────────────────────────────────────────
 
 def detect_allergy_medication_conflict(extracted: list[dict]) -> list[dict]:
     """
-    finds cases where a medication is prescribed despite a documented allergy.
-    now includes drug-class matching (e.g. penicillin allergy + amoxicillin).
-
-    each conflict gets scored and severity may be revised by the ML layer.
+    Finds cases where a medication is prescribed despite a documented allergy.
+    Includes drug-class matching (e.g. penicillin allergy + amoxicillin).
     """
     sorted_notes = sorted(extracted, key=lambda x: x.get("charttime") or "")
 
-    # build allergy registry, first occurrence wins
     allergy_sources: dict[str, dict] = {}
     for note in sorted_notes:
         for allergy in note["_facts"]["allergies"]:
@@ -412,7 +419,6 @@ def detect_allergy_medication_conflict(extracted: list[dict]) -> list[dict]:
     for note in sorted_notes:
         for med in note["_facts"]["medications"]:
             med_key = normalize(med.split()[0])
-
             for allergy_key, source in allergy_sources.items():
                 exact_hit = allergy_key in med_key or med_key in allergy_key
                 class_hit = _allergy_class_conflict(source["raw"], med)
@@ -451,15 +457,11 @@ def detect_allergy_medication_conflict(extracted: list[dict]) -> list[dict]:
 
 def detect_diagnosis_drift(extracted: list[dict]) -> list[dict]:
     """
-    finds cases where a previously noted diagnosis is described as resolved/negated
-    in a later encounter.
-
-    chronic filtering is now context-aware -- chronic conditions get skipped unless
-    the note confirms they're actually presenting (exacerbation etc.)
+    Finds cases where a previously noted diagnosis is described as
+    resolved/negated in a later encounter.
     """
     sorted_notes = sorted(extracted, key=lambda x: x.get("charttime") or "")
 
-    # build first-seen diagnosis map
     seen_diagnoses: dict[str, dict] = {}
     for note in sorted_notes:
         for diagnosis in note["_facts"]["diagnoses"]:
@@ -477,7 +479,6 @@ def detect_diagnosis_drift(extracted: list[dict]) -> list[dict]:
         for key, source in seen_diagnoses.items():
             if note["hadm_id"] == source["hadm_id"]:
                 continue
-
             for keyword, strength in KEYWORD_STRENGTH.items():
                 if keyword in text_lower and key in text_lower:
                     dedup_key = (key, note["hadm_id"])
@@ -493,7 +494,7 @@ def detect_diagnosis_drift(extracted: list[dict]) -> list[dict]:
                         "first_noted_in": source["hadm_id"],
                         "conflict_in": note["hadm_id"],
                         "resolution_keyword": keyword,
-                        "_keyword": keyword,  # internal, stripped before returning
+                        "_keyword": keyword,
                         "is_chronic": is_chronic(source["raw"]),
                         "explanation": (
                             f"'{source['raw']}' was previously noted but appears "
@@ -508,18 +509,33 @@ def detect_diagnosis_drift(extracted: list[dict]) -> list[dict]:
                     drift["severity"] = revised_severity
                     drift.pop("_keyword", None)
                     drift_list.append(drift)
-                    break  # one keyword per (diag, note) pair is enough
+                    break
 
     return drift_list
 
 
+# ── main entry point ──────────────────────────────────────────────────────────
+
 def detect_all_contradictions(notes: list[dict]) -> list[dict]:
     """
-    main entry point -- runs both detectors and returns sorted results.
-    sorted by severity rank then confidence (highest first).
-    """
-    extracted = extract_all_notes(notes)
+    Full pipeline: classifier gate → LLM extraction → rule-based detection → scoring.
 
+    Stage 1 (classifier gate) filters note pairs that are unlikely to contain
+    contradictions, saving ~140x latency vs running the LLM on everything.
+    Stage 2-4 run only on notes the classifier flagged.
+    """
+    if not notes:
+        return []
+
+    # ── Stage 1: classifier gate ──────────────────────────────────────────────
+    gated_notes = _classifier_gate(notes)
+    if not gated_notes:
+        return []  # classifier confident there are no contradictions
+
+    # ── Stage 2: LLM extraction (only on gated notes) ────────────────────────
+    extracted = extract_all_notes(gated_notes)
+
+    # ── Stage 3 + 4: rule-based detection + severity scoring ─────────────────
     contradictions: list[dict] = []
     contradictions += detect_allergy_medication_conflict(extracted)
     contradictions += detect_diagnosis_drift(extracted)
@@ -528,7 +544,7 @@ def detect_all_contradictions(notes: list[dict]) -> list[dict]:
     contradictions.sort(
         key=lambda c: (
             severity_rank.get(c.get("severity", "LOW"), 2),
-            -(c.get("confidence") or 0.0)
+            -(c.get("confidence") or 0.0),
         )
     )
 

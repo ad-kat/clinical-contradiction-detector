@@ -7,12 +7,16 @@ from dotenv import load_dotenv
 import os
 import sys
 import time
+import logging
 
 sys.path.append(".")
 load_dotenv()
 
 from nlp.llm_extractor import extract_all
 from nlp.detector import detect_all_contradictions
+from nlp.classifier import get_classifier
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="ClinicalContradiction API",
@@ -21,14 +25,33 @@ app = FastAPI(
 )
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# engine only gets used when DEMO_MODE=false (real local data)
-engine = create_engine(os.getenv("DATABASE_URL"))
+engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///./demo.db"))
 
 DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() == "true"
 
 
-# synthetic demo patients -- used when DEMO_MODE=true (public Render deploy)
-# real MIMIC-IV data never leaves local machine
+@app.on_event("startup")
+async def startup_event():
+    """
+    Warm up the DistilBERT classifier on startup so the first request
+    doesn't pay the model-load latency (~1-2s).
+    Falls back gracefully if the model directory is missing.
+    """
+    clf = get_classifier()
+    if clf.is_available():
+        try:
+            clf.warm_up()
+            logger.info("Classifier ready.")
+        except Exception as e:
+            logger.warning(f"Classifier warm-up failed (will retry on first request): {e}")
+    else:
+        logger.warning(
+            "Classifier model not found — running in rule-based-only mode. "
+            "All note pairs will be sent to LLM extraction."
+        )
+
+
+# ── synthetic demo patients ───────────────────────────────────────────────────
 DEMO_PATIENTS = [
     {
         "subject_id": 10001,
@@ -108,7 +131,7 @@ DEMO_PATIENTS = [
 ]
 
 
-# ---------- request models ----------
+# ── request models ────────────────────────────────────────────────────────────
 
 class NoteInput(BaseModel):
     text: str
@@ -124,7 +147,7 @@ class BatchRequest(BaseModel):
     stop_on_first_conflict: bool = False
 
 
-# ---------- routes ----------
+# ── routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/")
 def root():
@@ -133,19 +156,53 @@ def root():
 
 @app.get("/health")
 def health():
+    clf = get_classifier()
+    classifier_status = "ready" if clf._loaded else (
+        "available" if clf.is_available() else "unavailable"
+    )
     if DEMO_MODE:
-        return {"status": "healthy", "database": "demo_mode", "demo_mode": True}
+        return {
+            "status": "healthy",
+            "database": "demo_mode",
+            "demo_mode": True,
+            "classifier": classifier_status,
+        }
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        return {"status": "healthy", "database": "connected"}
+        return {
+            "status": "healthy",
+            "database": "connected",
+            "classifier": classifier_status,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error: {e}")
 
 
+@app.get("/classifier/info")
+def classifier_info():
+    """Return classifier model metadata and eval results."""
+    import json
+    clf = get_classifier()
+    info = {
+        "available": clf.is_available(),
+        "loaded": clf._loaded,
+        "model_dir": clf.model_dir,
+        "threshold": clf.threshold,
+    }
+    # attach eval results if present
+    for fname in ("eval_results_binary.json", "eval_results_type.json"):
+        path = os.path.join(clf.model_dir, fname)
+        if os.path.isfile(path):
+            with open(path) as f:
+                key = fname.replace(".json", "")
+                info[key] = json.load(f)
+    return info
+
+
 @app.post("/extract")
 def extract(note: NoteInput):
-    """extract clinical facts from a single note (for testing / debugging)"""
+    """Extract clinical facts from a single note (for testing / debugging)."""
     facts = extract_all(note.text)
     return {
         "hadm_id": note.hadm_id,
@@ -157,7 +214,7 @@ def extract(note: NoteInput):
 
 @app.post("/detect")
 def detect(req: PatientRequest):
-    """detect cross-encounter contradictions for a patient"""
+    """Detect cross-encounter contradictions for a patient."""
     if DEMO_MODE:
         patient = next((p for p in DEMO_PATIENTS if p["subject_id"] == req.subject_id), None)
         if not patient:
@@ -203,9 +260,8 @@ def detect(req: PatientRequest):
 @app.post("/batch")
 def batch_detect(req: BatchRequest):
     """
-    run contradiction detection across multiple patients.
-    capped at 20 to avoid hammering the Groq rate limit.
-    returns per-patient results + aggregate summary.
+    Run contradiction detection across multiple patients.
+    Capped at 20 to avoid hammering the Groq rate limit.
     """
     if len(req.subject_ids) > 20:
         raise HTTPException(status_code=400, detail="Batch limit is 20 patients per request.")
@@ -239,19 +295,13 @@ def batch_detect(req: BatchRequest):
             continue
 
         notes = [
-            {
-                "subject_id": r.subject_id,
-                "hadm_id": r.hadm_id,
-                "note_type": r.note_type,
-                "charttime": r.charttime,
-                "text": r.text
-            }
+            {"subject_id": r.subject_id, "hadm_id": r.hadm_id,
+             "note_type": r.note_type, "charttime": r.charttime, "text": r.text}
             for r in rows
         ]
 
         try:
             contradictions = detect_all_contradictions(notes)
-            # sleep between patients to stay under groq rate limit
             time.sleep(5)
         except Exception as e:
             results.append({
@@ -296,7 +346,7 @@ def batch_detect(req: BatchRequest):
 
 @app.get("/patients")
 def list_patients(limit: int = 100):
-    """list patient subject_ids that have discharge notes"""
+    """List patient subject_ids that have discharge notes."""
     if DEMO_MODE:
         return {"patients": [p["subject_id"] for p in DEMO_PATIENTS], "demo_mode": True}
 
@@ -315,13 +365,20 @@ def list_patients(limit: int = 100):
 
 @app.get("/stats")
 def stats():
-    """database stats -- just row counts"""
+    """Database stats — row counts + classifier info."""
+    clf = get_classifier()
+    classifier_info = {
+        "available": clf.is_available(),
+        "loaded": clf._loaded,
+    }
+
     if DEMO_MODE:
         return {
             "total_patients":        len(DEMO_PATIENTS),
             "total_discharge_notes": sum(len(p["notes"]) for p in DEMO_PATIENTS),
             "total_admissions":      len(DEMO_PATIENTS),
             "total_prescriptions":   0,
+            "classifier":            classifier_info,
             "demo_mode": True
         }
 
@@ -335,7 +392,8 @@ def stats():
         "total_patients":        patients,
         "total_discharge_notes": notes,
         "total_admissions":      admissions,
-        "total_prescriptions":   prescriptions
+        "total_prescriptions":   prescriptions,
+        "classifier":            classifier_info,
     }
 
 

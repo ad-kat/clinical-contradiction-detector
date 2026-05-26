@@ -1,0 +1,12 @@
+{
+  "model": "distilbert-base-uncased",
+  "model_dir": "models/deberta-clinical",
+  "task": "type",
+  "data": "data/contradiction_dataset_v2.jsonl",
+  "train_examples": 9993,
+  "val_examples": 1111,
+  "f1": 0.856,
+  "f1_average": "macro",
+  "avg_latency_ms": 0.4,
+  "p95_latency_ms": 0.6
+}

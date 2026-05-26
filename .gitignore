@@ -12,65 +12,67 @@ build/
 .eggs/
 pip-wheel-metadata/
 
-# Virtual environments 
+# Virtual environments
 venv/
 .venv/
 env/
 .env/
 
-# Environment variables 
+# Environment variables
 .env
 .env.local
 .env.*.local
 *.env
 
-# MIMIC-IV data — NEVER commit (DUA + HIPAA) 
-data/
-*.csv
-*.gz
-*.parquet
+# MIMIC-IV raw data — NEVER commit (DUA + HIPAA)
 data/raw/
-data/contradiction_dataset.jsonl
 data/*.csv
 data/*.csv.gz
 data/*.parquet
-data/*.jsonl
 
-# Trained models 
-models/
-*.bin
-*.safetensors
-*.pt
+# Synthetic / distilled training data — safe to commit (no patient identifiers)
+# data/contradiction_dataset.jsonl   <- committed
+# data/contradiction_dataset_v2.jsonl <- committed
+# data/drift_augmented.jsonl          <- committed
+
+# Trained models — committed selectively below
+# models/deberta-clinical/  <- committed (student model)
+# models/flan-t5-clinical/  <- NOT committed (large, deprecated)
+models/flan-t5-clinical/
+
+# Keep model checkpoints out — only final model files matter
+models/deberta-clinical/checkpoint-*/
+
+# Large binary artifacts we don't need in git
 *.pth
-*.ckpt
 
-# Jupyter 
+# Jupyter
 .ipynb_checkpoints/
 *.ipynb
 
-# OS 
+# OS
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# IDEs 
+# IDEs
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-# Docker 
+# Docker
 docker-compose.override.yml
 
-# Logs 
+# Logs
 *.log
 logs/
 
 # PostgreSQL local
 pgdata/
 
-# Pytest / coverage 
+# Pytest / coverage
 .pytest_cache/
 .coverage
 htmlcov/
