@@ -11,8 +11,8 @@ Label mapping:
   1 → allergy_medication (allergy-medication conflict)
   2 → diagnosis_drift    (diagnosis appears resolved then reappears)
 
-Binary F1:  0.731  @ 7.1ms avg latency
-Type F1:    0.866  @ 6.8ms avg latency  (macro, after augmentation)
+Binary F1:  0.868  @ 1.5ms avg latency
+Type F1:    0.856  macro @ 0.4ms avg latency  (after drift augmentation)
 Speedup:    ~140x vs Groq/Llama baseline
 
 Usage:
@@ -76,8 +76,16 @@ class ContradictionClassifier:
         t0 = time.perf_counter()
 
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
-        self._tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
-        self._model = AutoModelForSequenceClassification.from_pretrained(self.model_dir)
+
+        # If model.safetensors is a Git LFS pointer (<10KB), fall back to HF Hub.
+        safetensors_path = os.path.join(self.model_dir, "model.safetensors")
+        is_lfs_pointer = os.path.isfile(safetensors_path) and os.path.getsize(safetensors_path) < 10_000
+        load_from = "ad-kat/clinical-contradiction-detector" if is_lfs_pointer else self.model_dir
+        if is_lfs_pointer:
+            logger.warning("model.safetensors is a Git LFS pointer — loading from HuggingFace Hub")
+
+        self._tokenizer = AutoTokenizer.from_pretrained(load_from)
+        self._model = AutoModelForSequenceClassification.from_pretrained(load_from)
         self._model.to(self._device)
         self._model.eval()
 

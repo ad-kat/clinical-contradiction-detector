@@ -363,7 +363,12 @@ def _classifier_gate(notes: list[dict]) -> list[dict]:
     pair_results: list[dict] = []
 
     for note_a, note_b in combinations(sorted_notes, 2):
-        result = clf.predict(note_a["text"], note_b["text"])
+        try:
+            result = clf.predict(note_a["text"], note_b["text"])
+        except Exception as e:
+            logger.warning("Classifier predict failed — disabling gate, falling back to full pipeline: %s", e)
+            CLASSIFIER_AVAILABLE = False
+            return notes
         pair_results.append({
             "hadm_a": note_a.get("hadm_id"),
             "hadm_b": note_b.get("hadm_id"),

@@ -64,9 +64,9 @@ These inconsistencies are a known contributor to adverse drug events and diagnos
 - `DIAGNOSIS_DRIFT`: Detects conditions documented as active in one encounter and negated/resolved in a later one. Filters 80+ chronic conditions and historical-prefix phrases to reduce false positives. Severity: MEDIUM.
 
 ### 5.3 ML Classifier (Knowledge Distillation)
-- Teacher: Rule-based extractor generates 8,358 labeled examples from consecutive MIMIC-IV discharge note pairs
+- Teacher: Rule-based extractor generates labeled examples from consecutive MIMIC-IV discharge note pairs; drift class augmented via `scripts/generate_drift_data.py` → 11,104 examples total (v2)
 - Student: DistilBERT (distilbert-base-uncased) fine-tuned for binary contradiction detection and 3-class type classification
-- Inference: 7ms avg, ~140x faster than Groq/Llama at equivalent task
+- Inference: 1.5ms avg (binary), 0.4ms avg (type), ~140x faster than Groq/Llama at equivalent task
 
 ### 5.4 API
 - 8 FastAPI endpoints including single-patient analysis, batch analysis (up to 20 patients), per-patient longitudinal reasoning, and severity-tagged contradiction output
@@ -93,12 +93,12 @@ These inconsistencies are a known contributor to adverse drug events and diagnos
 
 | Metric | Value |
 |---|---|
-| Binary contradiction F1 | 0.731 |
-| Type classification F1 (macro) | 0.629 |
-| Avg inference latency | 7.1 ms |
-| p95 inference latency | 9.0 ms |
+| Binary contradiction F1 | 0.868 |
+| Type classification F1 (macro) | 0.856 |
+| Avg inference latency (binary) | 1.5 ms |
+| Avg inference latency (type) | 0.4 ms |
 | Speedup vs LLM baseline | ~140x |
-| Training data size | 8,358 examples |
+| Training data size | 11,104 examples (v2, with drift augmentation) |
 | MIMIC-IV coverage | 145,914 patients, 331,793 notes |
 
 ---
@@ -107,8 +107,8 @@ These inconsistencies are a known contributor to adverse drug events and diagnos
 
 | Priority | Item | Status |
 |---|---|---|
-| P0 | Baseline comparison (TF-IDF + LR) | Planned |
-| P0 | Augment diagnosis_drift training data | Planned |
+| P0 | Augment diagnosis_drift training data | Done -> `data/drift_augmented.jsonl` (2,746 examples) |
+| P0 | Baseline comparison (TF-IDF + LR) | ✅ Done -> `models/baseline_results.json` |
 | P1 | Clinical expert label validation (~100 samples) | Planned |
 | P1 | Workshop paper submission (AMIA / BioNLP) | Planned |
 | P2 | Multi-institution dataset (eICU, MIMIC-III) | Backlog |
