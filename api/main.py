@@ -4,7 +4,6 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import create_engine, text
 from dotenv import load_dotenv
-import asyncio
 import os
 import sys
 import time
@@ -33,29 +32,14 @@ DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() == "true"
 
 @app.on_event("startup")
 async def startup_event():
-    """
-    Warm up the DistilBERT classifier in a background thread so the port
-    binds immediately. Model loads in background; first request may be slow
-    if it arrives before warm-up finishes (lazy load handles it).
-    """
     clf = get_classifier()
     if clf.is_available():
-        asyncio.create_task(_warm_up_bg(clf))
+        logger.info("Classifier available — will load on first /detect request.")
     else:
         logger.warning(
             "Classifier model not found — running in rule-based-only mode. "
             "All note pairs will be sent to LLM extraction."
         )
-
-
-async def _warm_up_bg(clf):
-    try:
-        await asyncio.to_thread(clf.warm_up)
-        logger.info("Classifier ready.")
-    except Exception as e:
-        logger.warning(f"Classifier warm-up failed (will retry on first request): {e}")
-
-
 # ── synthetic demo patients ───────────────────────────────────────────────────
 DEMO_PATIENTS = [
     {

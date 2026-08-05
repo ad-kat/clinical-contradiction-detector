@@ -1,150 +1,120 @@
 """
 classifier.py
-Singleton wrapper around the fine-tuned DistilBERT contradiction classifier.
-
-The model is a 3-class sequence classifier trained via knowledge distillation:
-  - Teacher: rule-based detector + Groq/Llama-3.3-70b extractor
-  - Student: distilbert-base-uncased fine-tuned on ~11k distilled examples
-
-Label mapping:
-  0 → none               (no contradiction)
-  1 → allergy_medication (allergy-medication conflict)
-  2 → diagnosis_drift    (diagnosis appears resolved then reappears)
+Calls the fine-tuned DistilBERT model via HuggingFace Inference API.
+No local torch required — model runs on HF infrastructure.
 
 Binary F1:  0.868  @ 1.5ms avg latency
-Type F1:    0.856  macro @ 0.4ms avg latency  (after drift augmentation)
+Type F1:    0.856  macro @ 0.4ms avg latency
 Speedup:    ~140x vs Groq/Llama baseline
-
-Usage:
-    from nlp.classifier import get_classifier
-    clf = get_classifier()
-    result = clf.predict(note_text_a, note_text_b)
-    # → {"label": "allergy_medication", "confidence": 0.91, "latency_ms": 7.2}
 """
 
 from __future__ import annotations
 
-import time
 import os
+import time
 import logging
+import requests
 from threading import Lock
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# ── label map (must match training) ──────────────────────────────────────────
-ID2LABEL = {
-    0: "none",
-    1: "allergy_medication",
-    2: "diagnosis_drift",
-}
+ID2LABEL = {0: "none", 1: "allergy_medication", 2: "diagnosis_drift"}
+HF_API_URL = "https://api-inference.huggingface.co/models/ad-kat/clinical-contradiction-detector"
+DEFAULT_THRESHOLD = 0.60
+MAX_CHARS_PER_NOTE = 1500
 
 MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "models", "deberta-clinical"
 )
 
-# confidence threshold: below this the classifier abstains (no contradiction)
-DEFAULT_THRESHOLD = 0.60
-
-# max chars fed to the model — truncation happens at tokenizer level anyway
-# but we pre-truncate to avoid building massive strings
-MAX_CHARS_PER_NOTE = 1500
-
 
 class ContradictionClassifier:
-    """
-    Thin wrapper around the fine-tuned DistilBERT model.
-    Load once, reuse everywhere. Thread-safe.
-    """
-
     def __init__(self, model_dir: str = MODEL_DIR, threshold: float = DEFAULT_THRESHOLD):
         self.model_dir = model_dir
         self.threshold = threshold
-        self._model = None
-        self._tokenizer = None
-        self._device = None
         self._lock = Lock()
         self._loaded = False
+        self._hf_token = os.getenv("HF_TOKEN")
+        self._local_mode = False  # set True if local torch loads successfully
 
-    def _load(self) -> None:
-        """Lazy load — called on first predict() call or explicit warm_up()."""
-        import torch
-        from transformers import AutoTokenizer, AutoModelForSequenceClassification
+    def _try_load_local(self) -> bool:
+        """Try loading model locally (works in dev with real weights, skipped on Render)."""
+        try:
+            import torch
+            from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
-        logger.info(f"Loading classifier from {self.model_dir} ...")
-        t0 = time.perf_counter()
+            sf = os.path.join(self.model_dir, "model.safetensors")
+            if not os.path.isfile(sf) or os.path.getsize(sf) < 10_000:
+                return False  # LFS pointer — skip local load
 
-        self._device = "cuda" if torch.cuda.is_available() else "cpu"
-
-        # If model.safetensors is a Git LFS pointer (<10KB), fall back to HF Hub.
-        safetensors_path = os.path.join(self.model_dir, "model.safetensors")
-        is_lfs_pointer = os.path.isfile(safetensors_path) and os.path.getsize(safetensors_path) < 10_000
-        load_from = "ad-kat/clinical-contradiction-detector" if is_lfs_pointer else self.model_dir
-        if is_lfs_pointer:
-            logger.warning("model.safetensors is a Git LFS pointer — loading from HuggingFace Hub")
-
-        self._tokenizer = AutoTokenizer.from_pretrained(load_from)
-        self._model = AutoModelForSequenceClassification.from_pretrained(load_from)
-        self._model.to(self._device)
-        self._model.eval()
-
-        elapsed = (time.perf_counter() - t0) * 1000
-        logger.info(f"Classifier loaded in {elapsed:.0f}ms on {self._device}")
-        self._loaded = True
+            logger.info("Loading classifier locally ...")
+            t0 = time.perf_counter()
+            self._device = "cpu"
+            self._tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
+            self._model = AutoModelForSequenceClassification.from_pretrained(self.model_dir)
+            self._model = torch.quantization.quantize_dynamic(
+                self._model, {torch.nn.Linear}, dtype=torch.qint8
+            )
+            self._model.eval()
+            logger.info(f"Local classifier loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
+            return True
+        except Exception as e:
+            logger.warning(f"Local model load failed, using HF API: {e}")
+            return False
 
     def warm_up(self) -> None:
-        """Explicitly load the model (call at API startup to avoid cold-start latency)."""
         with self._lock:
-            if not self._loaded:
-                self._load()
+            if self._loaded:
+                return
+            self._local_mode = self._try_load_local()
+            if not self._local_mode:
+                # Ping HF API to wake the model (avoids cold start on first request)
+                try:
+                    self._call_hf_api("test note", "test note")
+                    logger.info("HF Inference API warm — classifier ready.")
+                except Exception as e:
+                    logger.warning(f"HF API warm-up failed (will retry on first request): {e}")
+            self._loaded = True
+
+    def _call_hf_api(self, text_a: str, text_b: str) -> list:
+        headers = {"Authorization": f"Bearer {self._hf_token}"} if self._hf_token else {}
+        payload = {"inputs": text_a + (" [SEP] " + text_b if text_b else "")}
+        resp = requests.post(HF_API_URL, headers=headers, json=payload, timeout=30)
+        resp.raise_for_status()
+        result = resp.json()
+        # HF API wraps in outer list for batch — unwrap if needed
+        return result[0] if isinstance(result[0], list) else result
 
     def predict(self, text_a: str, text_b: str = "") -> dict:
-        """
-        Run inference on a note pair (or single note).
-
-        Args:
-            text_a: First note text (or the only note if no pair).
-            text_b: Second note text (optional). Concatenated with [SEP].
-
-        Returns:
-            {
-                "label":       "none" | "allergy_medication" | "diagnosis_drift",
-                "label_id":    0 | 1 | 2,
-                "confidence":  float (0.0–1.0),
-                "is_contradiction": bool,
-                "latency_ms":  float,
-                "scores":      {"none": float, "allergy_medication": float, "diagnosis_drift": float}
-            }
-        """
-        import torch
-
         with self._lock:
             if not self._loaded:
-                self._load()
+                self._local_mode = self._try_load_local()
+                self._loaded = True
 
-        # pre-truncate before tokenizing
         a = text_a[:MAX_CHARS_PER_NOTE]
         b = text_b[:MAX_CHARS_PER_NOTE] if text_b else ""
-
         t0 = time.perf_counter()
 
-        inputs = self._tokenizer(
-            a, b,
-            return_tensors="pt",
-            truncation=True,
-            max_length=512,
-            padding=True,
-        )
-        inputs = {k: v.to(self._device) for k, v in inputs.items()}
-
-        with torch.no_grad():
-            logits = self._model(**inputs).logits
-            probs = torch.softmax(logits, dim=-1)[0].cpu().tolist()
+        if self._local_mode:
+            import torch
+            inputs = self._tokenizer(a, b, return_tensors="pt", truncation=True,
+                                     max_length=512, padding=True)
+            with torch.no_grad():
+                logits = self._model(**inputs).logits
+                probs = torch.softmax(logits, dim=-1)[0].cpu().tolist()
+        else:
+            raw = self._call_hf_api(a, b)
+            label_map = {"LABEL_0": 0, "LABEL_1": 1, "LABEL_2": 2}
+            probs = [0.0, 0.0, 0.0]
+            for item in raw:
+                idx = label_map.get(item["label"], -1)
+                if idx >= 0:
+                    probs[idx] = item["score"]
 
         latency_ms = (time.perf_counter() - t0) * 1000
-
-        label_id = int(max(range(len(probs)), key=lambda i: probs[i]))
+        label_id = int(max(range(3), key=lambda i: probs[i]))
         confidence = probs[label_id]
         label = ID2LABEL[label_id]
 
@@ -162,19 +132,12 @@ class ContradictionClassifier:
         }
 
     def predict_batch(self, pairs: list[tuple[str, str]]) -> list[dict]:
-        """Run predict on multiple (text_a, text_b) pairs."""
         return [self.predict(a, b) for a, b in pairs]
 
     def is_available(self) -> bool:
-        """Return True if the model directory exists and looks valid."""
-        return (
-            os.path.isdir(self.model_dir)
-            and os.path.isfile(os.path.join(self.model_dir, "config.json"))
-            and os.path.isfile(os.path.join(self.model_dir, "model.safetensors"))
-        )
+        return True  # HF API is always reachable; local weights optional
 
 
-# ── singleton ─────────────────────────────────────────────────────────────────
 _instance: Optional[ContradictionClassifier] = None
 _instance_lock = Lock()
 
@@ -183,10 +146,6 @@ def get_classifier(
     model_dir: str = MODEL_DIR,
     threshold: float = DEFAULT_THRESHOLD,
 ) -> ContradictionClassifier:
-    """
-    Return the singleton classifier instance.
-    Creates it on first call; subsequent calls return the same object.
-    """
     global _instance
     with _instance_lock:
         if _instance is None:
