@@ -63,7 +63,7 @@ python scripts/evaluate_classifier.py --task both
 
 ## Pipeline
 
-![Pipeline diagram](docs/architecture.png)
+![Pipeline diagram](docs/pipeline_diagram.png)
 
 The system runs in four stages:
 
@@ -78,50 +78,7 @@ The gate is the central design decision. The DistilBERT student model was distil
 
 ## Architecture (ASCII)
 
-```
-MIMIC-IV discharge notes (331K records, local only)
-              |
-              v
-      Discharge note pairs
-      (consecutive admissions per patient)
-              |
-              v
- ┌────────────────────────────────┐
- │   STAGE 1: DISTILBERT GATE     │
- │   Fine tuned on 11,104 examples│
- │   ~1.5ms per pair              │
- │   confidence >= 0.60: proceed  │
- │   confidence <  0.60: skip     │
- └────────────┬───────────────────┘
-              | (flagged pairs only)
-              v
- ┌────────────────────────────────┐
- │  STAGE 2: LLM EXTRACTION      │
- │  Groq + Qwen3-27b              │
- │  allergies, medications,       │
- │  diagnoses extracted as JSON   │
- │  ~1-3s per note                │
- └────────────┬───────────────────┘
-              v
- ┌────────────────────────────────┐
- │  STAGE 3: RULE BASED CHECK    │
- │  ALLERGY_MEDICATION_CONFLICT   │
- │  DIAGNOSIS_DRIFT               │
- └────────────┬───────────────────┘
-              v
- ┌────────────────────────────────┐
- │  STAGE 4: SEVERITY SCORING    │
- │  Feature weighted confidence   │
- │  HIGH / MEDIUM / LOW           │
- └────────────┬───────────────────┘
-              v
- FastAPI backend + PostgreSQL
- REST endpoints + Docker
-       |             |
-       v             v
- Local dashboard   Public demo
- (MIMIC-IV data)  (synthetic only)
-```
+![SYSTEM ARCHITECTURE](docs/system_architecture.png)
 
 ---
 
@@ -437,7 +394,7 @@ MIMIC-IV data is de-identified per PhysioNet standards. The public Render deploy
 
 ## Acknowledgments
 
-Claude (Anthropic) assisted with Git LFS configuration, HuggingFace Hub upload, knowledge distillation pipeline discussion, and debugging the ML training loop.
+Claude (Anthropic) assisted with Git LFS configuration, HuggingFace Hub upload, knowledge distillation pipeline discussion, GIF generation and debugging the ML training loop.
 
 ---
 
@@ -445,4 +402,4 @@ Claude (Anthropic) assisted with Git LFS configuration, HuggingFace Hub upload, 
 
 **Adri Katyayan** | MS Computer Science, Stony Brook University
 
-[LinkedIn](https://www.linkedin.com/in/adri-katyayan-21a0b2222/) | [GitHub](https://github.com/ad-kat) | [HuggingFace](https://huggingface.co/ad-kat) | adri.katyayan@stonybrook.edu
+[LinkedIn](https://www.linkedin.com/in/adri-katyayan-21a0b2222/) | [GitHub](https://github.com/ad-kat) | [HuggingFace](https://huggingface.co/ad-kat) | adkatyayan@gmail.com
