@@ -3,7 +3,7 @@ extractor.py -- regex-based extraction (scaffold / fallback)
 
 This was the original approach before switching to the LLM extractor.
 Keeping it around because:
-  1. useful as a fast pre-filter or fallback if Groq is down
+  1. useful as a fast pre-filter or fallback if the LLM API is down
   2. some of the section parsing logic might be reusable later
 
 Not actively used in the main pipeline anymore -- llm_extractor.py handles

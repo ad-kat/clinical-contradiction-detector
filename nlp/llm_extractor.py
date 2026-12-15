@@ -8,7 +8,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# TODO: maybe swap this for openai later if groq gets unreliable...or paid
 client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 # tried a few prompt variations -- this one gives the most consistent JSON output.
@@ -37,7 +36,7 @@ def _call_llm(note_text: str, retries: int = 3) -> dict:
     for attempt in range(retries):
         try:
             response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model="qwen/qwen3-27b",
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": f"Extract facts from this note:\n\n{note_text.strip()}"}

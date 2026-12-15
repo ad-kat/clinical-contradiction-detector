@@ -57,7 +57,7 @@ These inconsistencies are a known contributor to adverse drug events and diagnos
 
 ### 5.1 Fact Extraction (Dual-Mode)
 - **Rule-based (spaCy + regex):** Fast, deterministic extraction from structured note sections (ALLERGIES, MEDICATIONS ON ADMISSION, DISCHARGE DIAGNOSES). Used as teacher signal for training data generation.
-- **LLM-based (Groq/Llama-3.3-70b):** Higher recall on free-text narrative sections. Used for production extraction with structured JSON output enforced via prompt engineering.
+- **LLM-based (Groq/Qwen3-27b):** Higher recall on free-text narrative sections. Used for production extraction with structured JSON output enforced via prompt engineering.
 
 ### 5.2 Contradiction Detection
 - `ALLERGY_MEDICATION_CONFLICT`: Cross-references extracted allergies against prescribed medications using ingredient-level matching. Severity: HIGH.

@@ -8,7 +8,7 @@ Architecture (as of May 2026):
       ↓ confidence ≥ 0.60 → proceed
       ↓ confidence < 0.60 → skip this note pair (no contradiction)
 
-  Stage 2 — LLM extraction (Groq/Llama-3.3-70b, ~1-3s/note)
+  Stage 2 — LLM extraction (Groq/Qwen3-27b, ~1-3s/note)
       ↓ extracts structured facts: allergies, medications, diagnoses
 
   Stage 3 — Rule-based detectors

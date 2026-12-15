@@ -303,7 +303,7 @@ print(f"Contradiction F1 (binary):  {f1_binary:.3f}")
 print(f"Type F1 (macro, 3-class):   {f1_macro:.3f}")
 print(f"Avg inference latency:      {avg_lat:.1f} ms/sample")
 print(f"p95 inference latency:      {p95_lat:.1f} ms/sample")
-print(f"Llama-3.3-70b via Groq API: ~800-1200 ms/sample (network bound)")
+print(f"Qwen3-27b via Groq API: ~800-1200 ms/sample (network bound)")
 print(f"Speedup vs Llama:           ~{1000/avg_lat:.0f}x")
 print("="*50)
 

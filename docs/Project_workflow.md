@@ -80,7 +80,7 @@ scripts/deberta_classifier.py
                 │
                 ▼
         Binary F1: 0.731 | Type F1: 0.629 macro
-        Inference: 7ms avg | ~140x faster than Groq/Llama
+        Inference: 7ms avg | ~140x faster than Groq/Qwen3-27b
 ```
 
 ---
@@ -94,7 +94,7 @@ Incoming patient note text
 nlp/extractor.py (rule-based, fast path)
         │
         ├── Success → structured facts JSON
-        └── Partial/failure → nlp/llm_extractor.py (Groq/Llama fallback)
+        └── Partial/failure → nlp/llm_extractor.py (Groq/Qwen3-27b fallback)
                                         │
                                         ▼
                                structured facts JSON

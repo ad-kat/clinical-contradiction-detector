@@ -19,7 +19,7 @@ ClinicalContradiction is a clinical NLP system built on a three-layer architectu
 |---|---|---|
 | Language | Python | 3.12 |
 | NLP -- rule-based | spaCy | ≥ 3.7 |
-| NLP -- LLM | Groq API / Llama-3.3-70b | -- |
+| NLP -- LLM | Groq API / Qwen3-27b | -- |
 | ML framework | PyTorch | ≥ 2.0 |
 | Transformers | HuggingFace Transformers | ≥ 4.40 |
 | Classifier model | distilbert-base-uncased | -- |

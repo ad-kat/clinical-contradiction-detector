@@ -5,7 +5,7 @@ No local torch required — model runs on HF infrastructure.
 
 Binary F1:  0.868  @ 1.5ms avg latency
 Type F1:    0.856  macro @ 0.4ms avg latency
-Speedup:    ~140x vs Groq/Llama baseline
+Speedup:    ~140x vs Groq/Qwen3-27b baseline
 """
 
 from __future__ import annotations
